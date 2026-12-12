@@ -1,5 +1,24 @@
 const apiBaseUrl = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
-const adminKey = (import.meta.env.VITE_ADMIN_API_KEY || "").trim();
+const SESSION_KEY = "ms_crm_session";
+// The key is typed by the admin. Keep it for this browser tab so a refresh
+// does not ask for it again. Closing the tab clears it.
+let adminKey = "";
+export function setAdminKey(value: string) {
+  adminKey = value.trim();
+  try {
+    if (adminKey) sessionStorage.setItem(SESSION_KEY, adminKey);
+    else sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* private browsing can block storage */
+  }
+}
+export function storedAdminKey(): string {
+  try {
+    return (sessionStorage.getItem(SESSION_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
 const REQUEST_TIMEOUT_MS = 25_000;
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -34,6 +53,7 @@ export type GameStatus = {
   category_titles: Record<string, string>;
   latest_winners: { week_key: string; winner_ids: number[] } | null;
   bot_connected: boolean;
+  auto_mode: boolean;
 };
 
 export type WinningStock = { ticker: string; votes: number; tied: boolean };
@@ -82,5 +102,124 @@ export const api = {
 };
 
 export function isApiConfigured(): boolean {
-  return Boolean(apiBaseUrl);
+  // An empty base uses the same-origin Railway host / local Vite proxy.
+  return true;
+}
+
+export type Member = {
+  discord_id: string;
+  username: string;
+  full_name: string | null;
+  email: string | null;
+  phone: string | null;
+  marketing_consent: boolean | null;
+  created_at: string | null;
+  updated_at: string | null;
+  subscription_status: string;
+  subscription_kind: "paid" | "complimentary" | "ended" | "none";
+};
+
+export type Subscription = {
+  discord_id: string;
+  username: string;
+  full_name: string;
+  email: string;
+  status: string;
+  payment_status: string | null;
+  kind: "paid" | "complimentary" | "ended";
+  is_active: boolean;
+  stripe_customer_id: string | null;
+  stripe_subscription_id: string | null;
+  current_period_end: string | null;
+  canceled_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  last_event_type: string | null;
+};
+
+export type Payment = {
+  invoice_id: string;
+  date: string;
+  discord_id: string;
+  username: string;
+  email: string;
+  status: "succeeded" | "failed";
+  amount: number;
+  currency: string;
+  reason: string;
+};
+
+export type CrmDashboard = {
+  registered_accounts: number;
+  paid_members: number;
+  complimentary_members: number;
+  ended_subscriptions: number;
+  new_accounts_7d: number;
+  revenue_7d: number;
+  revenue_30d: number;
+  failed_payments_7d: number;
+  bot_connected: boolean;
+};
+
+export type ReportKind = "subscriptions" | "users" | "payments";
+
+function rangeQuery(start?: string, end?: string): string {
+  const params = new URLSearchParams();
+  if (start) params.set("start", start);
+  if (end) params.set("end", end);
+  const q = params.toString();
+  return q ? `?${q}` : "";
+}
+
+export const crm = {
+  dashboard: () => request<CrmDashboard>("/api/crm/dashboard"),
+  members: () => request<Member[]>("/api/crm/members"),
+  subscriptions: () => request<Subscription[]>("/api/crm/subscriptions"),
+  payments: (start?: string, end?: string) =>
+    request<Payment[]>(`/api/crm/payments${rangeQuery(start, end)}`),
+  auditLog: (limit = 200) => request<Record<string, unknown>[]>(`/api/game/audit?limit=${limit}`),
+  grantSubscription: (member: string, reason: string, until?: string) =>
+    request<{ ok: boolean; username: string; discord_id: string; until: string | null }>(
+      "/api/crm/subscriptions/grant",
+      { method: "POST", body: JSON.stringify({ member, reason, until: until || null }) }
+    ),
+  cancelSubscription: (discordId: string, reason: string) =>
+    request<{ ok: boolean; canceled_in_stripe: string | null }>(
+      `/api/crm/subscriptions/${discordId}/cancel`,
+      { method: "POST", body: JSON.stringify({ reason }) }
+    ),
+  deleteUser: (discordId: string, reason: string) =>
+    request<{ ok: boolean; site_account_deleted: boolean; canceled_subscription: string | null }>(
+      `/api/users/${discordId}/delete`,
+      { method: "POST", body: JSON.stringify({ reason, confirm_discord_id: discordId }) }
+    ),
+};
+
+/** Fetch a report with the admin key and save it as a file. */
+export async function downloadReport(
+  kind: ReportKind,
+  format: "xlsx" | "docx",
+  start?: string,
+  end?: string
+): Promise<void> {
+  const params = new URLSearchParams({ format });
+  if (start) params.set("start", start);
+  if (end) params.set("end", end);
+  const res = await fetch(`${apiBaseUrl}/api/crm/reports/${kind}?${params}`, {
+    headers: adminKey ? { "X-Admin-Key": adminKey } : {},
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error((body as { detail?: string }).detail || res.statusText);
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${kind}_${start || "all"}_${end || "today"}.${format}`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
